@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Second Screen receiver</title>
+<!-- Second Screen custom Chromecast receiver. Hosted on GitHub Pages; launched by the app's Cast App ID. -->
+<script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #screen { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #status { position: absolute; left: 3%; bottom: 4%; color: #aaa; font: 28px/1.4 sans-serif; text-shadow: 0 0 6px #000; }
+  #splash { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+            color: #ccc; font: 48px sans-serif; }
+</style>
+</head>
+<body>
+<div id="splash">Second Screen</div>
+<img id="screen" alt="">
+<div id="status">Waiting for phone…</div>
+<script>
+  const NS = 'urn:x-cast:com.zsecondscreen.v1';
+  const ctx = cast.framework.CastReceiverContext.getInstance();
+  const screen = document.getElementById('screen');
+  const statusEl = document.getElementById('status');
+  const splash = document.getElementById('splash');
+  let cfg = null, pollTimer = null, senders = new Set();
+
+  function status(text) { statusEl.textContent = text || ''; }
+
+  function report(mode, error) {
+    for (const id of senders) {
+      try { ctx.sendCustomMessage(NS, id, { type: 'status', mode, error: error || '' }); } catch (e) {}
+    }
+  }
+
+  function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+
+  // Preferred: one continuous MJPEG stream; the browser swaps frames in place, no flicker.
+  function startStream(c) {
+    cfg = c;
+    stopPoll();
+    status('Connecting to phone…');
+    let gotFrame = false;
+    screen.onload = () => { gotFrame = true; splash.style.display = 'none'; status(''); report('stream'); };
+    screen.onerror = () => { startPoll('stream failed'); };
+    screen.src = c.stream + '?t=' + Date.now();
+    setTimeout(() => { if (!gotFrame && cfg === c && !pollTimer) startPoll('no stream frames'); }, 6000);
+  }
+
+  // Fallback: fetch the latest frame repeatedly, swapping only after it has fully loaded.
+  function startPoll(reason) {
+    stopPoll();
+    screen.onload = screen.onerror = null;
+    const loader = new Image();
+    let busy = false, failures = 0;
+    pollTimer = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      loader.onload = () => {
+        busy = false; failures = 0;
+        screen.src = loader.src;
+        splash.style.display = 'none'; status('');
+      };
+      loader.onerror = () => {
+        busy = false;
+        if (++failures === 10) {
+          status('Cannot reach the phone. Same Wi-Fi?');
+          report('poll', 'Chromecast cannot reach the phone at ' + cfg.latest + ' (same Wi-Fi? AP isolation off?)');
+        }
+      };
+      loader.src = cfg.latest + '?t=' + Date.now();
+    }, 120);
+    report('poll', '');
+    console.log('poll mode:', reason);
+  }
+
+  ctx.addCustomMessageListener(NS, (event) => {
+    const m = event.data || {};
+    senders.add(event.senderId);
+    if (m.type === 'stream' && (!cfg || cfg.stream !== m.stream)) startStream(m);
+  });
+
+  ctx.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, (e) => {
+    senders.add(e.senderId);
+    ctx.sendCustomMessage(NS, e.senderId, { type: 'hello' });
+  });
+  ctx.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, (e) => senders.delete(e.senderId));
+
+  const options = new cast.framework.CastReceiverOptions();
+  options.customNamespaces = { [NS]: cast.framework.system.MessageType.JSON };
+  options.disableIdleTimeout = true;
+  options.skipPlayersLoad = true;
+  ctx.start(options);
+</script>
+</body>
+</html>
