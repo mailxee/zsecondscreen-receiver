@@ -17,7 +17,6 @@
 <body>
 <div id="splash">Second Screen</div>
 <img id="screen" alt="">
-<video id="video" muted autoplay playsinline></video>
 <div id="status">Waiting for phone…</div>
 <script>
   const NS = 'urn:x-cast:com.zsecondscreen.v1';
@@ -25,7 +24,9 @@
   const screen = document.getElementById('screen');
   const statusEl = document.getElementById('status');
   const splash = document.getElementById('splash');
-  const video = document.getElementById('video');
+  // The video element is created per attempt, after the Cast framework has started: the
+  // framework takes over any <video> already on the page, which blocks our own playback.
+  let video = null;
   let videoSession = 0; // bumps on every (re)start so stale loops stop
   let cfg = null, pollTimer = null, senders = new Set();
   let fallbackNote = ''; // why video was abandoned; kept visible on the phone
@@ -80,8 +81,17 @@
     console.log('poll mode:', reason);
   }
 
-  function showPictures() { video.style.display = 'none'; screen.style.display = 'block'; }
-  function showVideo() { screen.style.display = 'none'; video.style.display = 'block'; }
+  function showPictures() { if (video) video.style.display = 'none'; screen.style.display = 'block'; }
+  function showVideo() { screen.style.display = 'none'; if (video) video.style.display = 'block'; }
+
+  function newVideoElement() {
+    if (video) { try { video.pause(); video.removeAttribute('src'); video.load(); } catch (e) {} video.remove(); }
+    video = document.createElement('video');
+    video.id = 'video';
+    video.muted = true; video.autoplay = true; video.playsInline = true;
+    document.body.insertBefore(video, statusEl);
+    return video;
+  }
 
   // Smooth-video mode: fragmented MP4 (H.264) over one long HTTP response, played via
   // Media Source Extensions. Falls back to the picture stream on any problem.
@@ -90,8 +100,11 @@
     stopPoll();
     const my = ++videoSession;
     const type = 'video/mp4; codecs="' + (c.codec || 'avc1.42E01F') + '"';
+    let step = 'checking decoder';
+    let startupTimer = null;
     const fail = (why) => {
       if (my !== videoSession) return;
+      clearTimeout(startupTimer);
       videoSession++;
       if ((attempt || 0) < 1) { console.log('video retry:', why); startVideo(c, 1); return; }
       fallbackNote = 'Video unavailable (' + why + '); showing pictures instead';
@@ -99,13 +112,19 @@
       showPictures();
       startStream(c);
     };
+    const setStep = (st) => { step = st; status('Connecting video… (' + st + ')'); };
+    // Whatever happens, give up on video if it is not playing within 10 s.
+    startupTimer = setTimeout(() => fail('stuck while ' + step), 10000);
     if (!('MediaSource' in window) || !MediaSource.isTypeSupported(type)) {
       attempt = 1; return fail('this Chromecast cannot play ' + type);
     }
-    status('Connecting video…');
+    setStep('opening decoder');
+    const v = newVideoElement();
+    v.style.display = 'none';
     const ms = new MediaSource();
-    video.src = URL.createObjectURL(ms);
+    v.src = URL.createObjectURL(ms);
     await new Promise((r) => ms.addEventListener('sourceopen', r, { once: true }));
+    if (my !== videoSession) return;
     let sb;
     try { sb = ms.addSourceBuffer(type); } catch (e) { attempt = 1; return fail('decoder: ' + e.message); }
     const queue = [];
@@ -118,40 +137,45 @@
       try { sb.appendBuffer(buf); } catch (e) { fail('append: ' + e.message); }
     };
     sb.addEventListener('updateend', () => {
-      const b = video.buffered;
+      const b = v.buffered;
       if (b.length) {
         const end = b.end(b.length - 1);
         // Stay at the live edge: jump forward if more than half a second behind.
-        if (end - video.currentTime > 0.5) video.currentTime = end - 0.05;
+        if (end - v.currentTime > 0.5) v.currentTime = end - 0.05;
         // Keep memory small on older Chromecasts.
-        if (!sb.updating && video.currentTime - b.start(0) > 15) { sb.remove(b.start(0), video.currentTime - 5); return; }
+        if (!sb.updating && v.currentTime - b.start(0) > 15) { sb.remove(b.start(0), v.currentTime - 5); return; }
       }
       pump();
     });
     sb.addEventListener('error', () => fail('decode error'));
+    v.addEventListener('error', () => fail('video element error ' + (v.error ? v.error.code : '')));
     let lastTime = -1, stalls = 0;
     const watchdog = setInterval(() => {
       if (my !== videoSession) { clearInterval(watchdog); return; }
-      if (video.currentTime > lastTime + 0.05) { stalls = 0; lastTime = video.currentTime; }
-      else if (++stalls >= 6) { clearInterval(watchdog); fail('no video frames'); }
+      if (v.currentTime > lastTime + 0.05) { stalls = 0; lastTime = v.currentTime; }
+      else if (++stalls >= 6 && step === 'playing') { clearInterval(watchdog); fail('video stopped'); }
     }, 1000);
     let announced = false;
-    video.onplaying = () => {
+    v.onplaying = () => {
       if (my !== videoSession || announced) return;
-      announced = true; fallbackNote = '';
+      announced = true; fallbackNote = ''; step = 'playing'; clearTimeout(startupTimer);
       splash.style.display = 'none'; status(''); showVideo(); report('video');
     };
     try {
+      setStep('connecting to phone');
       const resp = await fetch(c.video + '?t=' + Date.now(), { cache: 'no-store' });
-      if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      if (!resp.body || !resp.body.getReader) throw new Error('streaming fetch not supported');
       const reader = resp.body.getReader();
+      setStep('waiting for video data');
       for (;;) {
         const { value, done } = await reader.read();
         if (my !== videoSession) { reader.cancel(); return; }
-        if (done) throw new Error('stream ended');
+        if (done) throw new Error('phone ended the stream');
+        if (step === 'waiting for video data') setStep('decoding');
         queue.push(value);
         pump();
-        if (video.paused) video.play().catch(() => {});
+        if (v.paused) v.play().catch(() => {});
       }
     } catch (e) {
       fail(e.message || String(e));
